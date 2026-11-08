@@ -56,6 +56,12 @@
               "guides/webhooks",
               "guides/file-attachments"
             ]
+          },
+          {
+            "group": "Integrations",
+            "pages": [
+              "integrations/n8n"
+            ]
           }
         ]
       },
