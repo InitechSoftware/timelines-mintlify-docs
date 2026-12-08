@@ -234,7 +234,10 @@
             "group": "Templates",
             "pages": [
               "public-api-reference/waba/get-the-list-of-all-waba-templates-in-the-workspace",
-              "public-api-reference/waba/get-details-of-a-waba-template"
+              "public-api-reference/waba/get-details-of-a-waba-template",
+              "public-api-reference/waba/create-a-waba-template",
+              "public-api-reference/waba/edit-a-waba-template",
+              "public-api-reference/waba/delete-a-waba-template"
             ]
           }
         ]
