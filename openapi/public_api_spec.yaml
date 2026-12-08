@@ -340,7 +340,7 @@ paths:
         | Order | `error_code` | HTTP | `message` | When |
         |---|---|---|---|---|
         | 1 | `not_found` | 404 | `Chat not found.` | No such chat in this workspace, or the token cannot open it |
-        | 2 | `not_supported` | 405 | `This is a WABA chat. Use the /waba/chats and /waba/messages endpoints instead.` | The chat is a WABA chat |
+        | 2 | `not_supported` | 405 | `This is a WABA chat. Use /waba/chats/{chat_id}/read.` | The chat is a WABA chat |
         | 3 | `account_inactive` | 409 | `This chat is not connected to a WhatsApp account.` | The chat's WhatsApp account is gone |
         | 4 | `account_inactive` | 409 | `This WhatsApp account is suspended.` | The account is suspended (Paused or Sync paused on the accounts page) |
         | 5 | `account_inactive` | 409 | `This WhatsApp account is disconnected.` | The account is disconnected, paused, banned, blocked, needs payment, or in any other inactive state |
@@ -363,7 +363,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
               example:
                 status: error
-                message: This is a WABA chat. Use the /waba/chats and /waba/messages endpoints instead.
+                message: This is a WABA chat. Use /waba/chats/{chat_id}/read.
                 error_code: not_supported
         '409':
           description: The chat's WhatsApp account cannot send a read status.
@@ -496,12 +496,16 @@ paths:
       parameters:
       - $ref: '#/components/parameters/chat_id'
       requestBody:
-        description: A JSON describing recipient and message payload.
+        description: A JSON describing recipient and message payload, or a multipart/form-data
+          upload of a file with an optional text caption.
         required: true
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/MessageWithReply'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/MessageForm'
       responses:
         '200':
           description: Message accepted for async sending
@@ -763,7 +767,9 @@ paths:
       summary: Update WABA chat
       description: >
         Update WABA chat's name, assign responsible (by email), close / re-open,
-        or mark read / unread. Member-scoped tokens can update only chats on
+        or mark read / unread. `read` changes only the Timelines flag and sends
+        no read status on WhatsApp; use `POST /waba/chats/{chat_id}/read` to send it.
+        Member-scoped tokens can update only chats on
         WABA numbers visible to that member or chats where that member is
         responsible; an existing but inaccessible chat returns `permission_denied`.
       parameters:
@@ -782,6 +788,88 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/WabaChatInfoResponse'
+        <<: *http_errors_common
+  /waba/chats/{chat_id}/read:
+    post:
+      summary: Mark a WABA chat as read
+      description: >
+        Marks the WABA chat read in Timelines and, when the workspace sends read
+        receipts, sends the WhatsApp read status for the incoming messages.
+        The Timelines read flag is the inbox; the WhatsApp read status is what
+        the other person sees. `PATCH /waba/chats/{chat_id}` with `read` changes
+        only the Timelines flag.
+      parameters:
+      - $ref: '#/components/parameters/chat_id'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WabaChatInfoResponse'
+              example:
+                status: ok
+                data:
+                  id: 1000001
+                  name: John Doe
+                  phone: '+15551230000'
+                  is_group: false
+                  closed: false
+                  read: true
+                  labels:
+                  - label1
+                  - label2
+                  chatgpt_autoresponse_enabled: false
+                  responsible_email: kate.smitch@acme.com
+                  responsible_name: Kate Smith
+                  chat_url: https://app.timelines.ai/chat/1000001/messages/
+                  created_timestamp: 2024-01-08 10:35:18 +0200
+                  last_message_uid: 4f43a9a0-b87e-4667-adfd-689674c3326c
+                  last_message_timestamp: 2024-01-29 13:55:04 +0200
+                  unattended: false
+                  waba_account_id: 4021
+                  service_window_is_open: true
+                  service_window_expires_at: 2024-01-30 13:55:04 +0200
+                  referrals: []
+        '404':
+          description: Chat not found, or the caller cannot open it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                status: error
+                message: Chat not found.
+                error_code: not_found
+        '405':
+          description: Regular WhatsApp chat, which has its own read endpoint
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                status: error
+                message: This is a regular WhatsApp chat. Use /chats/{chat_id}/read.
+                error_code: not_supported
+        '409':
+          description: The WABA number cannot send a read status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                disconnected:
+                  summary: The number is disconnected, or the chat has no WABA number
+                  value:
+                    status: error
+                    message: This WhatsApp account is disconnected.
+                    error_code: account_inactive
+                disabled:
+                  summary: The number is disabled
+                  value:
+                    status: error
+                    message: This WhatsApp account is disabled.
+                    error_code: account_inactive
         <<: *http_errors_common
   /waba/chats/{chat_id}/labels:
     get:
@@ -1330,12 +1418,15 @@ paths:
     get:
       summary: Get the list of all WABA templates in the Workspace.
       description: >
-        Not filtered by template status. When the request is made on behalf
-        of a specific workspace member (e.g. an OAuth token tied to a
-        teammate), the list is scoped to templates under WABA numbers that
-        member can see; a workspace-level API key with no associated member
-        gets the full workspace list. The result is paginated, page size is
-        50 records, ordered by creation time (descending).
+        Without an associated member (a workspace-level API key): every
+        template of the workspace, in any status. On behalf of a workspace
+        member (e.g. an OAuth token tied to a teammate): the templates of
+        every WABA where the member can see a number, in any status, plus
+        the `APPROVED` templates of a WABA where the member is responsible
+        for a chat on one of its active numbers. Templates of a WABA with no
+        active number (shown as Disconnected in the app) are not listed. The
+        result is paginated, page size is 50 records, ordered by creation time
+        (descending).
       parameters:
       - in: query
         name: page
@@ -1353,12 +1444,54 @@ paths:
               schema:
                 $ref: '#/components/schemas/WabaTemplateListResponse'
         <<: *http_errors_common
+    post:
+      summary: Create a WABA template
+      description: >
+        Submits a new template to Meta for review under the WABA of `waba_account_id`; the template is shared by
+        every WABA account of that WABA. Requires the `templates:write` scope; a Chat View token cannot change
+        templates (`403 insufficient_scope`). A member's token may create only
+        under a WABA where the member can see at least one number (access through an assigned chat alone does not
+        count); a workspace API key may create under any WABA of the workspace.
+
+
+        `components` are Meta's template components verbatim, as `GET /waba/templates/{template_id}` returns them.
+        A media `HEADER` (`IMAGE` / `VIDEO` / `DOCUMENT`) takes `file_uid` of a file uploaded via `POST /files`
+        instead of Meta's `example.header_handle`; the server uploads the file to Meta. Checks that need no call to
+        Meta run first and are all listed in `errors[]`; anything else in `components` goes to Meta as is, and
+        Meta's refusal (invalid components, a duplicate `name` + `language`, a name of an approved template deleted
+        less than 30 days ago) or Meta's rate limit comes back as `validation_error` with Meta's text in `message`.
+        A WhatsApp Business connection whose Meta token no longer works returns `409 account_inactive`.
+
+
+        The response is the template as Meta stores it (Meta may add preset text, resolve a Flow by name or change
+        the category); its `status` is usually `PENDING` until Meta decides, and a `PENDING` template cannot be
+        sent. Meta's decision reaches subscribers as `waba:template:approved` / `waba:template:rejected`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WabaTemplateCreateRequest'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WabaTemplateDetailResponse'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        <<: *http_errors_common
   /waba/templates/{template_id}:
     get:
       summary: Get details of a WABA template
       description: >
         Returns a single WABA template by its internal `id`, mirroring Meta's
         template definition and listing the WABA accounts it can be used with.
+        Same access rule as `GET /waba/templates`; for a member, `accounts`
+        lists only the numbers they can see (empty when the template is
+        reached through a responsible chat). Any other id returns
+        `404 not_found`.
       parameters:
       - $ref: '#/components/parameters/waba_template_id'
       responses:
@@ -1368,6 +1501,56 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/WabaTemplateDetailResponse'
+        <<: *http_errors_common
+    patch:
+      summary: Edit a WABA template
+      description: >
+        Resubmits a template to Meta. Requires the `templates:write` scope; the same access rule as creating; a
+        Chat View token cannot change templates (`403 insufficient_scope`).
+        A template of a WABA with no active number returns `404 not_found`, as in `GET /waba/templates/{template_id}`.
+        Only `APPROVED`, `REJECTED` and `PAUSED` templates can be edited; `name` and `language` cannot change.
+        Send at least one field with a value. `components` replace the whole set (a component left out is removed); a media
+        `HEADER` takes a new `file_uid`, or, without one, keeps the current media of the same format.
+        The category cannot change to or from `AUTHENTICATION`. Meta's refusal (invalid components, a category
+        change of an approved template, its edit limit of once a day and ten times a month for an approved
+        template) or Meta's rate limit comes back as `validation_error` with Meta's text in `message`, and the
+        stored template is left as it was; a connection whose Meta token no longer works returns
+        `409 account_inactive`. On success the response is the template as Meta stores it after the edit (Meta may add preset
+        text); its `status` is usually `PENDING` until Meta decides.
+      parameters:
+      - $ref: '#/components/parameters/waba_template_id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WabaTemplateUpdateRequest'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WabaTemplateDetailResponse'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        <<: *http_errors_common
+    delete:
+      summary: Delete a WABA template
+      description: >
+        Deletes this template (this language only) on Meta and here. Requires the `templates:write` scope; the
+        same access rule as creating; a Chat View token cannot change templates (`403 insufficient_scope`); a
+        template of a WABA with no active number returns `404 not_found`. A
+        template already deleted on Meta is still removed here. Subscribers get
+        `waba:template:disabled`. Meta does not allow the name of a deleted approved template to be reused for 30
+        days.
+      parameters:
+      - $ref: '#/components/parameters/waba_template_id'
+      responses:
+        '200':
+          $ref: '#/components/responses/OK'
+        '409':
+          $ref: '#/components/responses/Conflict'
         <<: *http_errors_common
   /chats/{chat_id}/notes:
     post:
@@ -1667,12 +1850,16 @@ paths:
         WhatsApp account in the workspace. A message may contain a plaintext body
         or an attachment or both.
       requestBody:
-        description: A JSON describing recipient and message payload.
+        description: A JSON describing recipient and message payload, or a multipart/form-data
+          upload of a file with an optional text caption.
         required: true
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/MessageToPhone'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/MessageToPhoneForm'
       responses:
         '200':
           description: Success
@@ -2245,7 +2432,9 @@ paths:
         to a teammate who has not joined yet, their invitation, role and team are
         updated to match the request. A teammate who has already joined (active or
         suspended) is rejected with 409 and is not changed; change their role and
-        team with PATCH /workspace/teammates/{user_id}.
+        team with PATCH /workspace/teammates/{user_id}. While the person is still
+        being removed from this workspace, usually for a few minutes, the call is
+        refused with `409` and `member_removal_in_progress`; retry later.
       requestBody:
         description: A JSON object describing the invitation.
         required: true
@@ -2378,9 +2567,8 @@ paths:
       summary: List templates
       description: >-
         Returns all templates visible to the current user, ordered by
-        **updated_at** descending. Not paginated, not filtered. The response keeps
-        the same top-level shape as `GET /v2/templates`: `data.templates_count`
-        and `data.templates`.
+        **updated_at** descending. Not paginated, not filtered. The response has
+        `data.templates_count` and `data.templates`.
       responses:
         '200':
           description: Success
@@ -2485,273 +2673,15 @@ paths:
         '200':
           description: Success
         <<: *http_errors_common
-  /v2/chats:
-    get:
-      summary: Get full or filtered list of all chats in the Workspace (v2).
-      description: >
-        Behaves like `GET /chats`, using the same filters and the same `ChatInfo`
-        shape, but scopes the result to chats the caller's own workspace membership
-        has access to (rather than the workspace-wide list returned by v1).
-      parameters:
-      - in: query
-        name: label
-        schema:
-          type: string
-        description: filters chats having at least one of specified labels (comma-separated)
-        example: customer1,customer2,customer3
-      - in: query
-        name: whatsapp_account_id
-        schema:
-          type: string
-        description: filters chats belonging to one of the specified WhatsApp accounts
-          (in wid format, comma-separated)
-        example: 972501111111@s.whatsapp.net,972502222222@s.whatsapp.net
-      - in: query
-        name: group
-        schema:
-          type: boolean
-        description: filters chats that are either group chats (true) or direct chats (false)
-      - in: query
-        name: responsible
-        schema:
-          type: string
-        description: filters chats assigned to specific users (denoted by email address,
-          comma-separated)
-        example: john.doe@acme.com,anna.smith@acme.com
-      - in: query
-        name: name
-        schema:
-          type: string
-        description: 'filter chats that contain any of specified strings (case-insensitive,
-          comma-separated). Note: a string containing a whitespace will be matched
-          as exact substring without being split to words.'
-        example: acme sales,contacts
-      - in: query
-        name: read
-        schema:
-          type: boolean
-        description: filter chats that are either read (true) or unread (false)
-      - in: query
-        name: closed
-        schema:
-          type: boolean
-        description: filter chats that are either closed (true) or open (false)
-      - in: query
-        name: chatgpt_autoresponse_enabled
-        schema:
-          type: boolean
-        description: filter chats where chatgpt auto-response is enabled (true) or
-          disabled (false)
-      - in: query
-        name: page
-        schema:
-          type: integer
-        description: specify the page of results (each page contains up to 50 items),
-          starting with 1. Check "has more page" response value to see if more pages
-          are available.
-        example: 1
-      - in: query
-        name: created_after
-        schema:
-          type: string
-          format: date-time
-        description: filter chats that were created after this timestamp, can be specified
-          with created_before
-        example: '2024-12-31T23:59:59Z'
-      - in: query
-        name: created_before
-        schema:
-          type: string
-          format: date-time
-        description: filter chats that were created before this timestamp, can be
-          specified with created_after
-        example: '2024-12-31T23:59:59Z'
-      - in: query
-        name: whatsapp_phone
-        schema:
-          type: string
-        description: Filter chats by contact phone number(s) (comma-separated).
-          Each number is matched both against the direct chat's phone (tolerating
-          a leading `0` in place of the country code, or an already-international
-          number) and against group membership, so groups containing a matching
-          member are included too.
-        example: '+15551230000,0501111111'
-      - in: query
-        name: with_msg
-        schema:
-          type: boolean
-        description: when true, include the full last_message object (in addition
-          to last_message_uid / last_message_timestamp) for each chat.
-        example: true
-      responses:
-        '200':
-          description: Success
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ChatListResponse'
-        <<: *http_errors_common
-  /v2/chats/{chat_id}/messages:
-    get:
-      summary: Get filtered chat history (messages only) of the chat (v2)
-      description: Identical behavior to `GET /chats/{chat_id}/messages`.
-      parameters:
-      - $ref: '#/components/parameters/chat_id'
-      - in: query
-        name: from_me
-        schema:
-          type: boolean
-        description: specify true to filter messages sent from my WhatsApp account
-          (from any session), false to filter messages received from other WhatsApp
-          users.
-        example: true
-      - in: query
-        name: after
-        schema:
-          type: string
-        description: can specify date or datetime in ISO format to filter out messages
-          created AFTER the specified date (inclusive)
-        example: 2024-01-17 10:35
-      - in: query
-        name: before
-        schema:
-          type: string
-        description: can specify date or datetime in ISO format to filter out messages
-          created BEFORE the specified date (inclusive)
-        example: 2024-01-19 15:30
-      - in: query
-        name: after_message
-        schema:
-          type: string
-        description: can specify message uid to filter out messages created after
-          the specified message (excluding the specified message itself)
-        example: d8cc5a02-b676-4956-8710-3ee56330f356
-      - in: query
-        name: before_message
-        schema:
-          type: string
-        description: can specify message uid to filter out messages created before
-          the specified message (excluding the specified message itself)
-        example: d8cc5a02-b676-4956-8710-3ee56330f356
-      - in: query
-        name: sorting_order
-        schema:
-          type: string
-          enum:
-            - asc
-            - desc
-        description: 'order messages by timestamp, according to possible values: asc, desc'
-        example: asc
-      responses:
-        '200':
-          description: Success
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/MessageListResponse'
-        <<: *http_errors_common
-    post:
-      summary: Send message in existing chat (v2)
-      description: >
-        Same as `POST /chats/{chat_id}/messages`, except the request body does not
-        support `reply_to`.
-      parameters:
-      - $ref: '#/components/parameters/chat_id'
-      requestBody:
-        description: A JSON describing recipient and message payload.
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/Message'
-      responses:
-        '200':
-          description: Message accepted for async sending
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/MessageSendResponse'
-        <<: *http_errors_common
-  /v2/messages:
-    post:
-      summary: Send message to phone number (v2)
-      description: Identical behavior to `POST /messages`.
-      requestBody:
-        description: A JSON describing recipient and message payload.
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/MessageToPhone'
-      responses:
-        '200':
-          description: Success
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/MessageSendResponse'
-        <<: *http_errors_common
-  /v2/whatsapp_accounts:
-    get:
-      summary: Get the list of all WhatsApp accounts in the Workspace (v2).
-      description: >
-        Like `GET /whatsapp_accounts`, with an added `is_visible` flag reflecting
-        whether the caller's own workspace membership has access to each account.
-      responses:
-        '200':
-          description: Success
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/WhatsappAccountsResponseV2'
-        <<: *http_errors_common
-  /v2/templates:
-    get:
-      summary: Get the list of all legacy templates in the Workspace (v2).
-      description: >
-        Legacy template listing, kept for backward compatibility. Returns a richer,
-        internal representation (`can_be_edited`, `can_be_deleted`, `team_any`,
-        `sample_data`, `variable_source`, `attachment`) than `GET /templates`. New
-        integrations should prefer `GET /templates`.
-      responses:
-        '200':
-          description: Success
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/TemplateListResponseV2'
-        <<: *http_errors_common
-    post:
-      summary: Track legacy template usage (v2)
-      description: >
-        Records a usage event for the template identified by `template_id` and
-        emits the `TEMPLATE_SELECTED` analytics event, tagged with `origin`. Unlike
-        other Public API responses, this returns a bare `{"success": true}` body,
-        not the standard `{status, data}` envelope.
-      requestBody:
-        description: A JSON identifying the template and the calling UI surface.
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/TemplateTrackUsageV2Request'
-      responses:
-        '200':
-          description: Success
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SimpleSuccessResponse'
-        <<: *http_errors_common
-  /calls:
+  /v2/calls:
     get:
       tags:
       - calls
       summary: Get the list of calls in the Workspace.
       description: >
-        Calls the caller's own workspace membership has access to — the same
-        membership scoping as `GET /v2/chats`: only calls in chats the
-        membership can see. Newest first by call start, 50 per page (`page` +
+        Calls in chats the caller can see: a member token sees the chats its
+        membership can see, as on `GET /v2/chats`; a workspace token sees all
+        chats. Newest first by call start, 50 per page (`page` +
         `has_more_pages`, as on `/v2/chats`). When multiple filtering
         parameters are specified, logical AND operation is applied.
         WhatsApp calling must be enabled for the workspace; otherwise the
@@ -2834,7 +2764,7 @@ paths:
         The call with its recording and transcript status. `404 not_found` when
         the call does not exist, has no chat, or its chat is deleted;
         `403 permission_denied` when it sits in a chat
-        the caller's membership cannot see.
+        the caller cannot see.
         WhatsApp calling must be enabled for the workspace; otherwise the
         request returns `403 plan_feature_unavailable`.
       parameters:
@@ -3269,7 +3199,7 @@ components:
           type: string
           example: active
           description: >
-            Lifecycle status of the WABA account: `active`, `disabled`, or `disconnected`.
+            Status of the WABA account: `active` (can send), `disabled`, or `disconnected` (removed, or its Meta connection has no access token).
         owner_name:
           type: string
           example: John Doe
@@ -3336,7 +3266,7 @@ components:
           type: string
           example: active
           description: >
-            Lifecycle status of the WABA account: `active`, `disabled`, or `disconnected`.
+            Status of the WABA account: `active` (can send), `disabled`, or `disconnected` (removed, or its Meta connection has no access token).
         owner_name:
           type: string
           example: John Doe
@@ -3401,6 +3331,88 @@ components:
         meta_waba_id:
           type: string
           example: '210987654321098'
+        body_text:
+          type: string
+          example: "All bindings with {{discount}}% OFF\nOnly this weekend"
+          description: >
+            Text of the template's BODY component verbatim, with `{{...}}`
+            variable placeholders left unfilled; null if the template has no
+            BODY component. The full component set is available from
+            `GET /waba/templates/{template_id}`.
+    WabaTemplateCreateRequest:
+      type: object
+      required:
+      - waba_account_id
+      - name
+      - language
+      - category
+      - components
+      properties:
+        waba_account_id:
+          type: integer
+          example: 4021
+          description: Internal WABA account id (`GET /waba/accounts`); picks the WABA the template is created in.
+        name:
+          type: string
+          example: order_update
+          description: Lowercase letters, digits and underscores, up to 512; unique per WABA and language.
+        language:
+          type: string
+          example: en_US
+          description: Meta's language code, sent as is.
+        category:
+          type: string
+          example: UTILITY
+          description: '`MARKETING`, `UTILITY` or `AUTHENTICATION`.'
+        components:
+          type: array
+          items:
+            type: object
+          description: >
+            Meta's template components; exactly one `BODY`. A media `HEADER` carries `file_uid` of an uploaded
+            file.
+          example:
+          - type: HEADER
+            format: IMAGE
+            file_uid: 2d7b0c6e-3f59-4f2b-9d52-6d1f0f6a1b11
+          - type: BODY
+            text: Hi {{first_name}}, your order is on its way.
+            example:
+              body_text_named_params:
+              - param_name: first_name
+                example: Dana
+          - type: BUTTONS
+            buttons:
+            - type: QUICK_REPLY
+              text: Track order
+        parameter_format:
+          $ref: '#/components/schemas/WabaTemplateParameterFormat'
+        allow_category_change:
+          type: boolean
+          default: false
+          description: Lets Meta change the category instead of refusing a template that does not fit it.
+    WabaTemplateUpdateRequest:
+      type: object
+      properties:
+        components:
+          type: array
+          items:
+            type: object
+          description: >
+            The whole new set of components, as on create. A media `HEADER` without `file_uid` keeps the current
+            media of the same format.
+        category:
+          type: string
+          example: MARKETING
+          description: '`MARKETING` or `UTILITY`; an `AUTHENTICATION` template stays `AUTHENTICATION`.'
+        parameter_format:
+          $ref: '#/components/schemas/WabaTemplateParameterFormat'
+    WabaTemplateParameterFormat:
+      type: string
+      enum:
+      - NAMED
+      - POSITIONAL
+      description: Variables as `{{name}}` (NAMED) or `{{1}}` (POSITIONAL); taken from the components when omitted.
     WabaTemplateDetail:
       type: object
       required:
@@ -3478,16 +3490,53 @@ components:
               enum:
               - null
           description: >
-            Template variable values grouped by section. Supported keys: `header`, `body`.
+            Template variable values grouped by section. Supported keys: `header`, `body` and `buttons` (one URL
+            suffix per URL button whose URL ends in a variable, in button order, e.g. `A-1027` for
+            `https://example.com/track/{{1}}`). A section the template needs must have exactly that many non-empty
+            values (`template_variables_mismatch` otherwise); a section it does not need is ignored.
           example:
             header: [Dana]
             body: [Dana, A-1027]
+            buttons: [A-1027]
+        location:
+          $ref: '#/components/schemas/WabaOutboundTemplateLocation'
+        coupon_code:
+          type: string
+          minLength: 1
+          maxLength: 20
+          example: SUMMER20
+          description: >
+            The offer code a `COPY_CODE` button copies. Required for a template with that button
+            (`template_variables_mismatch` without it); a template without it refuses it (`validation_error`).
+    WabaOutboundTemplateLocation:
+      type: object
+      description: >
+        The map pin of a template with a `LOCATION` header. Required for such a template
+        (`template_variables_mismatch` without it); a template without a `LOCATION` header refuses it
+        (`validation_error`).
+      required:
+      - latitude
+      - longitude
+      properties:
+        latitude:
+          type: number
+          example: 52.3676
+        longitude:
+          type: number
+          example: 4.9041
+        name:
+          type: string
+          example: Acme store
+        address:
+          type: string
+          example: Damrak 1, Amsterdam
     WabaOutboundMessage:
       type: object
       description: >
-        Exactly one of `text`, `file_uid`, or `template` must be provided (a file
-        may be sent together with a `text` caption; `template` cannot be combined
-        with `text`, `file_uid`, or a file upload). `waba_account_id` and `phone`
+        Exactly one of `text`, `file_uid`, `attachment_template_id`, or `template`
+        must be provided (a file may be sent together with a `text` caption;
+        `template` cannot be combined with `text`, `file_uid`,
+        `attachment_template_id`, or a file upload). `waba_account_id` and `phone`
         are required when sending without a chat id (i.e. via `POST /waba/messages`);
         they are ignored when sending into an existing chat.
       properties:
@@ -3498,6 +3547,12 @@ components:
         file_uid:
           type: string
           description: Previously uploaded Public API file UID.
+        attachment_template_id:
+          type: integer
+          description: a template ID of the attachment to be sent. The template must
+            be created in the workspace before sending a message with it. Ignored
+            when a file or `file_uid` is provided.
+          example: 123456
         template:
           $ref: '#/components/schemas/WabaOutboundTemplate'
         waba_account_id:
@@ -3516,7 +3571,8 @@ components:
         file:
           type: string
           format: binary
-          description: A file content in binary format.
+          description: A file content in binary format, up to the attachment size limit
+            of the workspace's plan.
         text:
           type: string
           description: Optional caption text to send together with the file.
@@ -3622,6 +3678,42 @@ components:
               most recently connected WhatsApp account in the workspace will be used.
             example: '+14841111111'
       - $ref: '#/components/schemas/Message'
+    MessageForm:
+      type: object
+      required:
+      - file
+      properties:
+        file:
+          type: string
+          format: binary
+          description: A file content in binary format, up to the attachment size limit
+            of the workspace's plan. The multipart filename is used as the file name.
+        text:
+          type: string
+          description: Optional caption text to send together with the file.
+    MessageToPhoneForm:
+      allOf:
+      - type: object
+        required:
+        - phone
+        properties:
+          phone:
+            type: string
+            description: 'a phone number, formatted according to international phone
+              number standard, i.e.: [+][country code][area code][local phone number]'
+            example: '+14840000000'
+          whatsapp_account_phone:
+            type: string
+            description: the WhatsApp account (as a phone number, in international
+              format) to send from. If omitted, the most recently connected WhatsApp
+              account in the workspace will be used.
+            example: '+14841111111'
+          chat_name:
+            type: string
+            description: name of the chat to be created if there is no chat with
+              this phone number yet.
+            example: John Doe
+      - $ref: '#/components/schemas/MessageForm'
     MessageReactionSetRequest:
       type: object
       required:
@@ -3743,6 +3835,8 @@ components:
           type: array
           items:
             type: object
+            required:
+            - current
             properties:
               name:
                 type: string
@@ -3759,6 +3853,20 @@ components:
                 description: >
                   TimelinesAI chat ID of this member's one-on-one chat, if such a
                   chat exists; otherwise `null`.
+              current:
+                type: boolean
+                example: false
+                description: >
+                  `true` for the member that is the WhatsApp account owning this chat
+                  (matched by its phone JID or its LID); `false` for everyone else.
+        group_description:
+          type: string
+          nullable: true
+          example: Weekly sync of the sales team. Please keep it on topic.
+          description: >
+            The group's description as WhatsApp shows it; `null` when the group has
+            none. Only in the specific-chat response of a group chat; the chat lists
+            and one-to-one chats omit it.
         is_allowed_to_message:
           example: true
           type: boolean
@@ -4294,29 +4402,6 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/WhatsappAccountItem'
-    WhatsappAccountsListV2:
-      type: object
-      required:
-      - whatsapp_accounts
-      properties:
-        whatsapp_accounts:
-          type: array
-          items:
-            $ref: '#/components/schemas/WhatsappAccountItemV2'
-    WhatsappAccountsResponseV2:
-      type: object
-      required:
-      - status
-      - data
-      properties:
-        status:
-          type: string
-          example: ok
-          enum:
-          - ok
-          - error
-        data:
-          $ref: '#/components/schemas/WhatsappAccountsListV2'
 # teammates
     WorkspaceTeammateInvitation:
       type: object
@@ -4897,6 +4982,7 @@ components:
             - connected_accounts_limit_reached # 403 — connected accounts and in-progress phone links fill the seat limit
             - user_id_required         # 400 — a workspace token must name the member to pair
             - number_not_allowed       # 403 — the phone is not allowed to be linked with TimelinesAI
+            - member_removal_in_progress # 409 — the invited person is still being removed from this workspace
         errors:
           type: array
           description: Per-field validation diagnostics for request-schema (body/params)
@@ -5800,6 +5886,20 @@ components:
           example: Sales
       description: Partial representation used to update an existing template. Any
         omitted field keeps its current value.
+    TemplateAttachment:
+      type: object
+      nullable: true
+      required:
+      - filename
+      - size
+      properties:
+        filename:
+          type: string
+          example: price-list.pdf
+        size:
+          type: integer
+          description: File size in bytes.
+          example: 20480
     TemplateItem:
       type: object
       required:
@@ -5841,6 +5941,10 @@ components:
         updated_at:
           type: string
           example: '2026-07-17T09:00:00Z'
+        attachment:
+          description: File attached to the template; `null` when there is no attachment.
+          allOf:
+          - $ref: '#/components/schemas/TemplateAttachment'
       description: Server generated representation of a text template.
     TemplateInfoList:
       type: array
